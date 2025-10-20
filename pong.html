@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Jungle Pong</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #0b1f14; /* deep jungle floor */
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      -ms-user-select: none;
+      user-select: none;
+      overflow: hidden;
+      color: #e7f7e6;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji;
+    }
+
+    .root {
+      position: fixed;
+      inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+      display: grid;
+      place-items: center;
+    }
+
+    canvas {
+      width: min(100vw, 100vh * (16/9));
+      height: calc(min(100vw, 100vh * (16/9)) / (16/9));
+      max-width: 100vw;
+      max-height: 100vh;
+      display: block;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+      border-radius: 12px;
+      background: #0f2a1a;
+      touch-action: none; /* allow custom gestures */
+    }
+
+    .top-bar {
+      position: fixed;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      background: rgba(0,0,0,0.25);
+      padding: 8px 12px;
+      border-radius: 999px;
+      backdrop-filter: blur(4px);
+      align-items: center;
+      z-index: 5;
+      pointer-events: none; /* visual only */
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+
+    /* Simple on-screen hint button for mobile to toggle help */
+    .hint {
+      position: fixed;
+      right: 14px;
+      bottom: 14px;
+      z-index: 6;
+      background: rgba(0,0,0,0.3);
+      color: #e7f7e6;
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 13px;
+      line-height: 1;
+      backdrop-filter: blur(4px);
+      cursor: pointer;
+      user-select: none;
+    }
+    .hint:active { transform: translateY(1px); }
+  </style>
+</head>
+<body>
+  <div class="root">
+    <canvas id="game" width="960" height="540" aria-label="Jungle Pong"></canvas>
+  </div>
+  <div class="top-bar" id="topBar">Jungle Pong · Space: Start/Pause · M: Mute · 1: 1P/2P · H: Help</div>
+  <button class="hint" id="hintBtn" title="Show help">Help</button>
+
+  <script>
+    (function() {
+      'use strict';
+
+      const canvas = document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+      const topBar = document.getElementById('topBar');
+      const hintBtn = document.getElementById('hintBtn');
+
+      const BASE_WIDTH = 960;
+      const BASE_HEIGHT = 540;
+
+      // Game state
+      const gameState = {
+        running: false,
+        paused: false,
+        showHelp: true,
+        singlePlayer: true,
+        leftScore: 0,
+        rightScore: 0,
+        winningScore: 7,
+        lastTimestamp: 0,
+        accumulatedMs: 0,
+        muted: false,
+      };
+
+      // Audio (simple WebAudio bleeps)
+      let audioCtx = null;
+      function ensureAudio() {
+        if (!audioCtx) {
+          try {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          } catch (e) {
+            // Audio unavailable
+            audioCtx = null;
+          }
+        }
+      }
+      function playTone({ freq = 440, durationMs = 80, type = 'sine', gain = 0.05 }) {
+        if (gameState.muted || !audioCtx) return;
+        const osc = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        g.gain.value = gain;
+        osc.connect(g).connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+        osc.start(now);
+        g.gain.setValueAtTime(gain, now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(0.03, durationMs / 1000));
+        osc.stop(now + Math.max(0.05, durationMs / 900));
+      }
+      function sfxPaddle() { playTone({ freq: 520, type: 'square', durationMs: 70, gain: 0.05 }); }
+      function sfxWall() { playTone({ freq: 280, type: 'triangle', durationMs: 60, gain: 0.045 }); }
+      function sfxScore() { playTone({ freq: 180, type: 'sawtooth', durationMs: 150, gain: 0.06 }); }
+
+      // Entities
+      const ball = {
+        x: BASE_WIDTH / 2,
+        y: BASE_HEIGHT / 2,
+        vx: 0,
+        vy: 0,
+        radius: 9,
+        speed: 360, // px/sec base
+        maxSpeed: 820,
+      };
+
+      const leftPaddle = {
+        x: 32,
+        y: BASE_HEIGHT / 2 - 45,
+        width: 16,
+        height: 90,
+        speed: 500,
+        color: '#7b4b23',
+      };
+
+      const rightPaddle = {
+        x: BASE_WIDTH - 32 - 16,
+        y: BASE_HEIGHT / 2 - 45,
+        width: 16,
+        height: 90,
+        speed: 520, // AI speed cap
+        color: '#7b4b23',
+      };
+
+      const input = {
+        upLeft: false,
+        downLeft: false,
+        upRight: false,
+        downRight: false,
+        pointerYLeft: null,  // touch target
+        pointerYRight: null, // touch target for 2P
+      };
+
+      // Jungle decor
+      const jungle = {
+        leaves: [],
+        vines: [],
+        breezeT: 0,
+      };
+
+      function rand(min, max) { return Math.random() * (max - min) + min; }
+
+      function initJungle() {
+        jungle.leaves = [];
+        const leafCount = 60;
+        for (let i = 0; i < leafCount; i++) {
+          jungle.leaves.push({
+            x: rand(-60, BASE_WIDTH + 60),
+            y: rand(-40, BASE_HEIGHT + 40),
+            scale: rand(0.6, 1.4),
+            angle: rand(0, Math.PI * 2),
+            swaySpeed: rand(0.2, 0.8),
+            baseAngle: rand(-0.4, 0.4),
+            tone: rand(0, 1),
+          });
+        }
+        // Two side vines
+        jungle.vines = [
+          { x: 80, amp: 18, freq: 0.006, phase: rand(0, 1000) },
+          { x: BASE_WIDTH - 80, amp: 22, freq: 0.005, phase: rand(0, 1000) },
+        ];
+      }
+
+      function resetBall(direction = Math.random() < 0.5 ? -1 : 1) {
+        ball.x = BASE_WIDTH / 2;
+        ball.y = BASE_HEIGHT / 2;
+        const angle = rand(-0.28, 0.28); // shallow initial angle
+        const speed = ball.speed;
+        ball.vx = Math.cos(angle) * speed * direction;
+        ball.vy = Math.sin(angle) * speed;
+      }
+
+      function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
+
+      function startGame() {
+        gameState.running = true;
+        gameState.paused = false;
+        gameState.leftScore = 0;
+        gameState.rightScore = 0;
+        gameState.showHelp = false;
+        resetBall();
+        ensureAudio();
+      }
+
+      function togglePause() {
+        if (!gameState.running) return;
+        gameState.paused = !gameState.paused;
+      }
+
+      // Input handling
+      const KEY = {
+        W: 87, S: 83,
+        UP: 38, DOWN: 40,
+        SPACE: 32, P: 80, H: 72, M: 77,
+        ONE: 49, R: 82
+      };
+
+      window.addEventListener('keydown', (e) => {
+        if (!audioCtx && (e.key || e.keyCode)) ensureAudio();
+        switch (e.keyCode) {
+          case KEY.W: input.upLeft = true; break;
+          case KEY.S: input.downLeft = true; break;
+          case KEY.UP: input.upRight = true; break;
+          case KEY.DOWN: input.downRight = true; break;
+          case KEY.SPACE:
+            if (!gameState.running) startGame();
+            else togglePause();
+            break;
+          case KEY.P: togglePause(); break;
+          case KEY.H: gameState.showHelp = !gameState.showHelp; break;
+          case KEY.M: gameState.muted = !gameState.muted; break;
+          case KEY.ONE: gameState.singlePlayer = !gameState.singlePlayer; break;
+          case KEY.R: startGame(); break;
+        }
+      });
+      window.addEventListener('keyup', (e) => {
+        switch (e.keyCode) {
+          case KEY.W: input.upLeft = false; break;
+          case KEY.S: input.downLeft = false; break;
+          case KEY.UP: input.upRight = false; break;
+          case KEY.DOWN: input.downRight = false; break;
+        }
+      });
+
+      // Touch / pointer controls
+      function handlePointer(ev) {
+        const rect = canvas.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        for (const touch of (ev.touches ? ev.touches : [ev])) {
+          const x = touch.clientX;
+          const y = touch.clientY;
+          if (x < cx) input.pointerYLeft = ((y - rect.top) / rect.height) * BASE_HEIGHT;
+          else input.pointerYRight = ((y - rect.top) / rect.height) * BASE_HEIGHT;
+        }
+      }
+      function clearPointer(ev) {
+        if (ev.changedTouches && ev.touches && ev.touches.length > 0) {
+          // Still touching somewhere, recalc pointers
+          handlePointer(ev);
+          return;
+        }
+        input.pointerYLeft = null;
+        input.pointerYRight = null;
+      }
+      canvas.addEventListener('pointerdown', (e) => { ensureAudio(); handlePointer(e); });
+      canvas.addEventListener('pointermove', handlePointer);
+      canvas.addEventListener('pointerup', clearPointer);
+      canvas.addEventListener('pointercancel', clearPointer);
+      canvas.addEventListener('touchstart', (e) => { ensureAudio(); handlePointer(e); }, { passive: true });
+      canvas.addEventListener('touchmove', handlePointer, { passive: true });
+      canvas.addEventListener('touchend', clearPointer);
+      canvas.addEventListener('touchcancel', clearPointer);
+
+      hintBtn.addEventListener('click', () => {
+        ensureAudio();
+        gameState.showHelp = !gameState.showHelp;
+      });
+
+      // Resize: scale CSS size to fit while keeping internal logical size fixed
+      function resizeCanvas() {
+        // Keep internal drawing units at BASE_*; device pixel scale for crispness
+        const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+        canvas.width = Math.floor(BASE_WIDTH * dpr);
+        canvas.height = Math.floor(BASE_HEIGHT * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      window.addEventListener('resize', resizeCanvas);
+      resizeCanvas();
+      initJungle();
+
+      // Physics and update
+      function update(dt) {
+        const seconds = Math.min(0.033, dt / 1000); // clamp large dt spikes
+        jungle.breezeT += seconds;
+
+        // Paddle input (Left)
+        const leftCenter = leftPaddle.y + leftPaddle.height / 2;
+        let targetLeft = leftCenter;
+        if (input.pointerYLeft != null) {
+          targetLeft = input.pointerYLeft;
+        } else if (input.upLeft || input.downLeft) {
+          if (input.upLeft) leftPaddle.y -= leftPaddle.speed * seconds;
+          if (input.downLeft) leftPaddle.y += leftPaddle.speed * seconds;
+        }
+        if (input.pointerYLeft != null) {
+          const diff = targetLeft - leftCenter;
+          leftPaddle.y += clamp(diff, -leftPaddle.speed * seconds, leftPaddle.speed * seconds);
+        }
+        leftPaddle.y = clamp(leftPaddle.y, 8, BASE_HEIGHT - leftPaddle.height - 8);
+
+        // Paddle input (Right)
+        if (gameState.singlePlayer) {
+          // Simple AI follows ball with reaction delay and speed cap
+          const aiCenter = rightPaddle.y + rightPaddle.height / 2;
+          const anticipation = clamp((Math.abs(ball.vx) / (ball.maxSpeed)) * 120, 12, 120);
+          const targetY = ball.y + Math.sign(ball.vy) * anticipation;
+          const err = targetY - aiCenter + Math.sin(jungle.breezeT * 2) * 10;
+          const move = clamp(err, -rightPaddle.speed * seconds, rightPaddle.speed * seconds);
+          rightPaddle.y += move;
+          rightPaddle.y = clamp(rightPaddle.y, 8, BASE_HEIGHT - rightPaddle.height - 8);
+        } else {
+          const rightCenter = rightPaddle.y + rightPaddle.height / 2;
+          let targetRight = rightCenter;
+          if (input.pointerYRight != null) {
+            targetRight = input.pointerYRight;
+          } else if (input.upRight || input.downRight) {
+            if (input.upRight) rightPaddle.y -= rightPaddle.speed * seconds;
+            if (input.downRight) rightPaddle.y += rightPaddle.speed * seconds;
+          }
+          if (input.pointerYRight != null) {
+            const diff = targetRight - rightCenter;
+            rightPaddle.y += clamp(diff, -rightPaddle.speed * seconds, rightPaddle.speed * seconds);
+          }
+          rightPaddle.y = clamp(rightPaddle.y, 8, BASE_HEIGHT - rightPaddle.height - 8);
+        }
+
+        if (!gameState.running || gameState.paused) return;
+
+        // Ball movement
+        ball.x += ball.vx * seconds;
+        ball.y += ball.vy * seconds;
+
+        // Wall collisions
+        if (ball.y - ball.radius < 6) {
+          ball.y = 6 + ball.radius;
+          ball.vy = Math.abs(ball.vy);
+          sfxWall();
+        } else if (ball.y + ball.radius > BASE_HEIGHT - 6) {
+          ball.y = BASE_HEIGHT - 6 - ball.radius;
+          ball.vy = -Math.abs(ball.vy);
+          sfxWall();
+        }
+
+        // Paddle collisions: using AABB vs circle approximation
+        function collideWithPaddle(p) {
+          const closestX = clamp(ball.x, p.x, p.x + p.width);
+          const closestY = clamp(ball.y, p.y, p.y + p.height);
+          const dx = ball.x - closestX;
+          const dy = ball.y - closestY;
+          const distSq = dx*dx + dy*dy;
+          if (distSq <= ball.radius * ball.radius) {
+            // Reflect horizontally and add spin based on impact offset
+            const hitPos = (ball.y - (p.y + p.height / 2)) / (p.height / 2); // -1..1
+            const speed = Math.min(ball.maxSpeed, Math.hypot(ball.vx, ball.vy) * 1.05 + 10);
+            const direction = (p === leftPaddle) ? 1 : -1;
+            const angle = hitPos * 0.8; // max ~45deg
+            ball.vx = Math.cos(angle) * speed * direction;
+            ball.vy = Math.sin(angle) * speed;
+            // Nudge outside paddle to prevent sticking
+            if (direction === 1) ball.x = p.x + p.width + ball.radius + 0.5;
+            else ball.x = p.x - ball.radius - 0.5;
+            sfxPaddle();
+          }
+        }
+        if (ball.vx < 0) collideWithPaddle(leftPaddle);
+        else collideWithPaddle(rightPaddle);
+
+        // Scoring
+        if (ball.x < -ball.radius - 10) {
+          gameState.rightScore++;
+          sfxScore();
+          if (gameState.rightScore >= gameState.winningScore) {
+            gameOver(false);
+          } else {
+            resetBall(1);
+          }
+        } else if (ball.x > BASE_WIDTH + ball.radius + 10) {
+          gameState.leftScore++;
+          sfxScore();
+          if (gameState.leftScore >= gameState.winningScore) {
+            gameOver(true);
+          } else {
+            resetBall(-1);
+          }
+        }
+      }
+
+      function gameOver(leftWon) {
+        gameState.running = false;
+        gameState.paused = false;
+        gameState.showHelp = true;
+        ball.vx = 0; ball.vy = 0;
+      }
+
+      // Rendering
+      function drawBackground() {
+        // Gradient canopy
+        const g = ctx.createLinearGradient(0, 0, 0, BASE_HEIGHT);
+        g.addColorStop(0, '#0e3b22');
+        g.addColorStop(0.5, '#114628');
+        g.addColorStop(1, '#0d2f1c');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+
+        // Mist
+        for (let i = 0; i < 4; i++) {
+          ctx.globalAlpha = 0.03 + i * 0.02;
+          ctx.fillStyle = '#cfead0';
+          ctx.beginPath();
+          const y = (Math.sin(jungle.breezeT * 0.2 + i) * 20) + i * 120 + 60;
+          ctx.ellipse(BASE_WIDTH * 0.2 + i * 160, y, 240 - i * 20, 40 + i * 5, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      function drawLeaf(x, y, scale, angle, tone) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(angle);
+        ctx.scale(scale, scale);
+        const body = tone < 0.5 ? '#2f7d45' : '#2d6b3d';
+        const edge = tone < 0.5 ? '#62b170' : '#5aa86a';
+        ctx.fillStyle = body;
+        ctx.strokeStyle = edge;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.bezierCurveTo(20, -24, 72, -16, 96, 0);
+        ctx.bezierCurveTo(72, 16, 20, 24, 0, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // vein
+        ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(6, 0);
+        ctx.quadraticCurveTo(36, -8, 86, 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawJungleDecor() {
+        // Swaying side vines
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = '#205432';
+        ctx.fillStyle = '#2a6b40';
+        for (const v of jungle.vines) {
+          ctx.beginPath();
+          let first = true;
+          for (let y = -20; y <= BASE_HEIGHT + 20; y += 12) {
+            const sway = Math.sin((y + jungle.breezeT * 200 + v.phase) * v.freq) * v.amp;
+            const px = v.x + sway;
+            if (first) { ctx.moveTo(px, y); first = false; }
+            else ctx.lineTo(px, y);
+            // small leaves on vine
+            if (((y / 24) | 0) % 2 === 0) {
+              const leafAngle = Math.sin((y * 0.05) + jungle.breezeT) * 0.6;
+              drawLeaf(px + 8, y, 0.25, leafAngle, 0.4);
+            }
+          }
+          ctx.stroke();
+        }
+
+        // Scattered canopy leaves with breeze
+        for (const lf of jungle.leaves) {
+          const angle = lf.baseAngle + Math.sin(jungle.breezeT * lf.swaySpeed + lf.x * 0.01) * 0.4;
+          drawLeaf(lf.x, lf.y, lf.scale, angle, lf.tone);
+        }
+
+        // Center vine as net
+        ctx.save();
+        ctx.translate(BASE_WIDTH / 2, 0);
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = '#234f33';
+        ctx.beginPath();
+        let first = true;
+        for (let y = 0; y <= BASE_HEIGHT; y += 8) {
+          const px = Math.sin((y * 0.08) + jungle.breezeT * 1.2) * 8;
+          if (first) { ctx.moveTo(px, y); first = false; }
+          else ctx.lineTo(px, y);
+          if ((y % 64) === 0) drawLeaf(px + 10, y, 0.2, 0.6, 0.6);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawPaddle(p) {
+        // Wood plank style paddle with subtle highlight
+        const r = 6;
+        ctx.fillStyle = p.color;
+        ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+        ctx.lineWidth = 2;
+        roundRect(ctx, p.x, p.y, p.width, p.height, r, true, true);
+        // Vines around paddle
+        ctx.strokeStyle = 'rgba(46, 120, 72, 0.8)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let y = p.y + 6; y < p.y + p.height - 6; y += 16) {
+          const off = Math.sin(y * 0.2 + jungle.breezeT * 2) * 2;
+          ctx.moveTo(p.x - 3, y);
+          ctx.lineTo(p.x + p.width + 3 + off, y + 6);
+        }
+        ctx.stroke();
+      }
+
+      function drawBall() {
+        // Coconut style ball
+        const grd = ctx.createRadialGradient(ball.x - 4, ball.y - 4, 2, ball.x, ball.y, ball.radius + 4);
+        grd.addColorStop(0, '#915d2a');
+        grd.addColorStop(1, '#6f461e');
+        ctx.fillStyle = grd;
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+        ctx.fill();
+        // Husk speckles
+        ctx.fillStyle = 'rgba(0,0,0,0.15)';
+        for (let i = 0; i < 6; i++) {
+          const a = i * Math.PI / 3 + jungle.breezeT * 0.2;
+          ctx.beginPath();
+          ctx.arc(ball.x + Math.cos(a) * (ball.radius * 0.6), ball.y + Math.sin(a) * (ball.radius * 0.6), 1.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      function drawScoreboard() {
+        ctx.font = '700 42px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#e7f7e6';
+        const scoreText = `${gameState.leftScore}   ${gameState.rightScore}`;
+        ctx.fillText(scoreText, BASE_WIDTH / 2, 18);
+      }
+
+      function drawHelpOverlay() {
+        const lines = [
+          'Welcome to Jungle Pong!',
+          'Controls:',
+          'Left: W/S or touch left half',
+          gameState.singlePlayer ? 'Right: AI' : 'Right: Up/Down or touch right half',
+          'Space: Start/Pause · 1: Toggle 1P/2P · M: Mute · H: Help',
+          'First to 7 points wins. Press Space to Play.'
+        ];
+        ctx.save();
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        roundRect(ctx, BASE_WIDTH * 0.1, BASE_HEIGHT * 0.2, BASE_WIDTH * 0.8, BASE_HEIGHT * 0.6, 16, true, false);
+        ctx.globalAlpha = 1;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#e7f7e6';
+        ctx.font = '800 52px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto';
+        ctx.fillText('Jungle Pong', BASE_WIDTH / 2, BASE_HEIGHT * 0.28);
+        ctx.font = '500 20px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto';
+        let y = BASE_HEIGHT * 0.38;
+        for (const line of lines) {
+          ctx.fillText(line, BASE_WIDTH / 2, y);
+          y += 30;
+        }
+        ctx.restore();
+      }
+
+      function roundRect(ctx, x, y, w, h, r, fill, stroke) {
+        if (w < 2 * r) r = w / 2;
+        if (h < 2 * r) r = h / 2;
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + w, y, x + w, y + h, r);
+        ctx.arcTo(x + w, y + h, x, y + h, r);
+        ctx.arcTo(x, y + h, x, y, r);
+        ctx.arcTo(x, y, x + w, y, r);
+        ctx.closePath();
+        if (fill) ctx.fill();
+        if (stroke) ctx.stroke();
+      }
+
+      // Main loop
+      function frame(ts) {
+        if (!gameState.lastTimestamp) gameState.lastTimestamp = ts;
+        const dt = ts - gameState.lastTimestamp;
+        gameState.lastTimestamp = ts;
+
+        update(dt);
+
+        drawBackground();
+        drawJungleDecor();
+        drawPaddle(leftPaddle);
+        drawPaddle(rightPaddle);
+        drawBall();
+        drawScoreboard();
+        if (gameState.showHelp) drawHelpOverlay();
+
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+
+      // Initialize with a gentle idle ball
+      resetBall(Math.random() < 0.5 ? -1 : 1);
+      ball.vx = 0; ball.vy = 0; // idle until start
+
+      // Accessibility: click canvas to start
+      canvas.addEventListener('click', () => {
+        if (!gameState.running) startGame();
+      });
+    })();
+  </script>
+</body>
+</html>
+
+
